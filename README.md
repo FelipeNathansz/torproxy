@@ -40,4 +40,4 @@ sudo iptables -t nat -A OUTPUT -d 127.0.0.0/8 -j RETURN
 sudo iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5353
 sudo iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports 9041
 ```
-                                                   🛡️ 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥  SOMENTE IPV4    🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥🛡️
+                                     🛡️ 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥  SOMENTE IPV4    🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥 🔥🛡️
