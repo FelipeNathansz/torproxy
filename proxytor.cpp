@@ -227,7 +227,8 @@ bool recv_exact(const SocketGuard& sock, std::span<uint8_t> buffer) noexcept {
 
     std::vector<uint8_t> req{0x05, 0x01, 0x00, address_type};
     req.insert(req.end(), address, address + address_length);
-    const auto* port_bytes = reinterpret_cast<const uint8_t*>(&target_port);
+    uint16_t network_port = ::htons(target_port);
+    const auto* port_bytes = reinterpret_cast<const uint8_t*>(&network_port);
     req.insert(req.end(), port_bytes, port_bytes + sizeof(target_port));
     if (!send_exact(tor_sock, req)) {
         failure_stage = "request_send";
@@ -277,12 +278,12 @@ bool recv_exact(const SocketGuard& sock, std::span<uint8_t> buffer) noexcept {
 
 [[nodiscard]] std::optional<SocketGuard> connect_tor_ipv4(const sockaddr_in& target, std::string& failure_stage) {
     const auto* address = reinterpret_cast<const uint8_t*>(&target.sin_addr);
-    return connect_tor_socks(0x01, address, sizeof(target.sin_addr), target.sin_port, failure_stage);
+    return connect_tor_socks(0x01, address, sizeof(target.sin_addr), ::ntohs(target.sin_port), failure_stage);
 }
 
 [[nodiscard]] std::optional<SocketGuard> connect_tor_ipv6(const sockaddr_in6& target, std::string& failure_stage) {
     const auto* address = reinterpret_cast<const uint8_t*>(&target.sin6_addr);
-    return connect_tor_socks(0x04, address, sizeof(target.sin6_addr), target.sin6_port, failure_stage);
+    return connect_tor_socks(0x04, address, sizeof(target.sin6_addr), ::ntohs(target.sin6_port), failure_stage);
 }
 
 // Faz o túnel bidirecional (Relay) entre o cliente local e o socket do Tor usando poll()
