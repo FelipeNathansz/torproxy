@@ -11,6 +11,37 @@ O desenho do monitor Python está em [`docs/architecture.md`](docs/architecture.
 3. **Túnel SOCKS5:** O proxy negocia um handshake SOCKS5 diretamente com o daemon local do Tor (`127.0.0.1:9050`) e estabelece um túnel bidirecional (*relay*) para destinos IPv4 ou IPv6 utilizando `poll()`.
 4. **Listeners locais:** O proxy escuta em `127.0.0.1:9055` e, quando há suporte IPv6 disponível, também em `[::1]:9055`.
 
+### Fluxo simples
+
+```mermaid
+flowchart LR
+    APP[Aplicação] --> NET[iptables / ip6tables]
+    NET -->|Redireciona TCP| PROXY[Proxy C++ :9055]
+    PROXY -->|SOCKS5| TOR[Daemon Tor :9050]
+    TOR --> EXIT[Destino remoto]
+    PROXY -->|Eventos JSONL| MON[Monitor Python]
+    MON -->|Alertas e resumo| USER[Operador]
+```
+
+## 📊 Avaliação média do projeto
+
+Os valores são uma estimativa técnica da versão atual, em uma escala de 0 a 10. Não representam uma auditoria externa nem uma garantia de anonimato.
+
+| Área | Nota | Motivo |
+|---|---:|---|
+| Interceptação IPv4 | 9 | Listener e recuperação `SO_ORIGINAL_DST` implementados |
+| Interceptação IPv6 | 8 | Listener e recuperação `IP6T_SO_ORIGINAL_DST` implementados |
+| Comunicação SOCKS5 | 9 | Handshake local com Tor e fail-closed sem fallback direto |
+| Relay TCP | 8 | Encaminhamento bidirecional com `poll()` e RAII |
+| Monitoramento Python | 8 | Validação de sequência, alertas e resumos implementados |
+| Proteção contra vazamento do host | 3 | Não bloqueia globalmente outros processos de saída |
+| Cobertura DNS e UDP | 1 | Não há implementação integrada para DNS/UDP |
+| Anonimato observado | 5 | Tor oferece uma camada de anonimato, mas não elimina riscos de vazamento ou identidade da aplicação |
+
+**Média geral atual: 6,4/10.** O cálculo usa a média simples das oito áreas acima.
+
+O projeto já possui uma base funcional de proxy transparente e monitoramento. Para alcançar uma média próxima de 9, precisa adicionar política fail-closed no host, DNS seguro, controle completo IPv4/IPv6, proteção contra vazamento de processos, testes com o Tor real e auditoria independente.
+
 ## 🔒 Destaques Técnicos e Segurança
 
 * **Sintaxe Moderna (C++20):** Uso de `std::span` para manipulação segura de buffers sem risco de *buffer overflow* e `std::optional` para tratamento explícito de falhas.
