@@ -7,6 +7,12 @@
 #include <cstring>
 #include <utility>
 #include <cerrno>
+#include <atomic>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
 
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -46,6 +52,86 @@ public:
     [[nodiscard]] int get() const noexcept { return fd_; }
     [[nodiscard]] bool is_valid() const noexcept { return fd_ >= 0; }
 };
+
+std::mutex g_event_mutex;
+std::atomic<uint64_t> g_next_connection_id{1};
+
+[[nodiscard]] std::string json_escape(const std::string& value) {
+    std::string escaped;
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"':
+                escaped += "\\\"";
+                break;
+            case '\\':
+                escaped += "\\\\";
+                break;
+            case '\n':
+                escaped += "\\n";
+                break;
+            case '\r':
+                escaped += "\\r";
+                break;
+            case '\t':
+                escaped += "\\t";
+                break;
+            default:
+                if (ch < 0x20) {
+                    constexpr char hex[] = "0123456789abcdef";
+                    escaped += "\\u00";
+                    escaped += hex[ch >> 4];
+                    escaped += hex[ch & 0x0f];
+                } else {
+                    escaped += static_cast<char>(ch);
+                }
+        }
+    }
+    return escaped;
+}
+
+[[nodiscard]] bool emit_event(
+    uint64_t connection_id,
+    const std::string& event,
+    const std::string& details = {}) {
+    const char* event_path = std::getenv("TORPROXY_EVENTS");
+    if (event_path == nullptr || event_path[0] == '\0') return true;
+
+    std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    if (::gmtime_r(&now, &utc) == nullptr) return false;
+    char timestamp[32]{};
+    if (std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) return false;
+
+    std::string line = std::string("{\"timestamp\":\"") + timestamp +
+        "\",\"event\":\"" + json_escape(event) +
+        "\",\"connection_id\":" + std::to_string(connection_id) +
+        ",\"proxy_pid\":" + std::to_string(::getpid()) + details + "}\n";
+
+    std::lock_guard<std::mutex> lock(g_event_mutex);
+    int fd = ::open(event_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        std::cerr << "[Erro] Não foi possível abrir o arquivo de eventos: " << std::strerror(errno) << "\n";
+        return false;
+    }
+
+    size_t written = 0;
+    while (written < line.size()) {
+        ssize_t result = ::write(fd, line.data() + written, line.size() - written);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) {
+            std::cerr << "[Erro] Não foi possível gravar evento: " << std::strerror(errno) << "\n";
+            ::close(fd);
+            return false;
+        }
+        written += static_cast<size_t>(result);
+    }
+
+    if (::close(fd) < 0) {
+        std::cerr << "[Erro] Não foi possível fechar arquivo de eventos: " << std::strerror(errno) << "\n";
+        return false;
+    }
+    return true;
+}
 
 bool send_exact(const SocketGuard& sock, std::span<const uint8_t> data) noexcept {
     size_t total = 0;
@@ -91,9 +177,13 @@ bool recv_exact(const SocketGuard& sock, std::span<uint8_t> buffer) noexcept {
     const uint8_t* address,
     size_t address_length,
     uint16_t target_port,
+    std::string& failure_stage,
     uint16_t tor_port = 9050) {
     SocketGuard tor_sock(::socket(AF_INET, SOCK_STREAM, 0));
-    if (!tor_sock.is_valid()) return std::nullopt;
+    if (!tor_sock.is_valid()) {
+        failure_stage = "socket_create";
+        return std::nullopt;
+    }
 
     sockaddr_in tor_addr{};
     tor_addr.sin_family = AF_INET;
@@ -101,24 +191,58 @@ bool recv_exact(const SocketGuard& sock, std::span<uint8_t> buffer) noexcept {
     ::inet_pton(AF_INET, "127.0.0.1", &tor_addr.sin_addr);
 
     if (::connect(tor_sock.get(), reinterpret_cast<sockaddr*>(&tor_addr), sizeof(tor_addr)) < 0) {
+        failure_stage = "socks_connect";
+        return std::nullopt;
+    }
+
+    sockaddr_in connected_peer{};
+    socklen_t peer_length = sizeof(connected_peer);
+    if (::getpeername(tor_sock.get(), reinterpret_cast<sockaddr*>(&connected_peer), &peer_length) < 0) {
+        failure_stage = "socks_peer_check";
+        return std::nullopt;
+    }
+    if (connected_peer.sin_family != AF_INET ||
+        connected_peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
+        connected_peer.sin_port != htons(tor_port)) {
+        failure_stage = "socks_peer_unexpected";
         return std::nullopt;
     }
 
     // Handshake SOCKS5
     const uint8_t greeting[3] = {0x05, 0x01, 0x00};
-    if (!send_exact(tor_sock, greeting)) return std::nullopt;
+    if (!send_exact(tor_sock, greeting)) {
+        failure_stage = "greeting_send";
+        return std::nullopt;
+    }
 
     uint8_t greeting_resp[2]{};
-    if (!recv_exact(tor_sock, greeting_resp) || greeting_resp[1] != 0x00) return std::nullopt;
+    if (!recv_exact(tor_sock, greeting_resp)) {
+        failure_stage = "greeting_receive";
+        return std::nullopt;
+    }
+    if (greeting_resp[0] != 0x05 || greeting_resp[1] != 0x00) {
+        failure_stage = "greeting_rejected";
+        return std::nullopt;
+    }
 
     std::vector<uint8_t> req{0x05, 0x01, 0x00, address_type};
     req.insert(req.end(), address, address + address_length);
     const auto* port_bytes = reinterpret_cast<const uint8_t*>(&target_port);
     req.insert(req.end(), port_bytes, port_bytes + sizeof(target_port));
-    if (!send_exact(tor_sock, req)) return std::nullopt;
+    if (!send_exact(tor_sock, req)) {
+        failure_stage = "request_send";
+        return std::nullopt;
+    }
 
     uint8_t resp[4]{};
-    if (!recv_exact(tor_sock, resp) || resp[0] != 0x05 || resp[1] != 0x00) return std::nullopt;
+    if (!recv_exact(tor_sock, resp)) {
+        failure_stage = "reply_receive";
+        return std::nullopt;
+    }
+    if (resp[0] != 0x05 || resp[1] != 0x00) {
+        failure_stage = "reply_rejected";
+        return std::nullopt;
+    }
 
     size_t response_address_length = 0;
     switch (resp[3]) {
@@ -130,27 +254,35 @@ bool recv_exact(const SocketGuard& sock, std::span<uint8_t> buffer) noexcept {
             break;
         case 0x03: {
             uint8_t domain_length = 0;
-            if (!recv_exact(tor_sock, std::span(&domain_length, 1))) return std::nullopt;
+            if (!recv_exact(tor_sock, std::span(&domain_length, 1))) {
+                failure_stage = "reply_domain_length";
+                return std::nullopt;
+            }
             response_address_length = domain_length;
             break;
         }
         default:
+            failure_stage = "reply_address_type";
             return std::nullopt;
     }
 
     std::vector<uint8_t> response_address(response_address_length + sizeof(uint16_t));
-    if (!recv_exact(tor_sock, response_address)) return std::nullopt;
+    if (!recv_exact(tor_sock, response_address)) {
+        failure_stage = "reply_address_receive";
+        return std::nullopt;
+    }
+
     return tor_sock;
 }
 
-[[nodiscard]] std::optional<SocketGuard> connect_tor_ipv4(const sockaddr_in& target) {
+[[nodiscard]] std::optional<SocketGuard> connect_tor_ipv4(const sockaddr_in& target, std::string& failure_stage) {
     const auto* address = reinterpret_cast<const uint8_t*>(&target.sin_addr);
-    return connect_tor_socks(0x01, address, sizeof(target.sin_addr), target.sin_port);
+    return connect_tor_socks(0x01, address, sizeof(target.sin_addr), target.sin_port, failure_stage);
 }
 
-[[nodiscard]] std::optional<SocketGuard> connect_tor_ipv6(const sockaddr_in6& target) {
+[[nodiscard]] std::optional<SocketGuard> connect_tor_ipv6(const sockaddr_in6& target, std::string& failure_stage) {
     const auto* address = reinterpret_cast<const uint8_t*>(&target.sin6_addr);
-    return connect_tor_socks(0x04, address, sizeof(target.sin6_addr), target.sin6_port);
+    return connect_tor_socks(0x04, address, sizeof(target.sin6_addr), target.sin6_port, failure_stage);
 }
 
 // Faz o túnel bidirecional (Relay) entre o cliente local e o socket do Tor usando poll()
@@ -186,6 +318,16 @@ void relay_traffic(SocketGuard client, SocketGuard tor) {
 }
 
 void handle_client(SocketGuard client_sock, int family) {
+    const uint64_t connection_id = g_next_connection_id.fetch_add(1);
+    const char* family_name = family == AF_INET ? "ipv4" : "ipv6";
+    if (!emit_event(
+            connection_id,
+            "connection_accepted",
+            ",\"family\":\"" + std::string(family_name) + "\"")) {
+        std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o evento.\n";
+        return;
+    }
+
     char ip_str[INET6_ADDRSTRLEN]{};
     uint16_t target_port = 0;
     std::optional<SocketGuard> tor_sock;
@@ -194,20 +336,62 @@ void handle_client(SocketGuard client_sock, int family) {
         auto orig_dst = get_original_destination(client_sock);
         if (!orig_dst) {
             std::cerr << "[Erro] Falha ao obter SO_ORIGINAL_DST. O pacote veio via iptables REDIRECT?\n";
+            if (!emit_event(connection_id, "connection_failed", ",\"stage\":\"original_destination\"")) {
+                std::cerr << "[Erro] Não foi possível registrar a falha ao obter o destino original.\n";
+            }
             return;
         }
         ::inet_ntop(AF_INET, &orig_dst->sin_addr, ip_str, sizeof(ip_str));
         target_port = ntohs(orig_dst->sin_port);
-        tor_sock = connect_tor_ipv4(*orig_dst);
+        std::string failure_stage;
+        if (!emit_event(
+                connection_id,
+                "connection_started",
+                ",\"family\":\"ipv4\",\"destination_ip\":\"" + json_escape(ip_str) +
+                    "\",\"destination_port\":" + std::to_string(target_port))) {
+            std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o destino.\n";
+            return;
+        }
+        tor_sock = connect_tor_ipv4(*orig_dst, failure_stage);
+        const bool socks_success = tor_sock.has_value();
+        const std::string socks_details =
+            ",\"socks_ip\":\"127.0.0.1\",\"socks_port\":9050,\"success\":" +
+            std::string(socks_success ? "true" : "false") +
+            (socks_success ? "" : ",\"failure_stage\":\"" + failure_stage + "\"");
+        if (!emit_event(connection_id, "socks_result", socks_details)) {
+            std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o resultado SOCKS5.\n";
+            return;
+        }
     } else {
         auto orig_dst = get_original_destination_ipv6(client_sock);
         if (!orig_dst) {
             std::cerr << "[Erro] Falha ao obter IP6T_SO_ORIGINAL_DST. O pacote veio via ip6tables REDIRECT?\n";
+            if (!emit_event(connection_id, "connection_failed", ",\"stage\":\"original_destination\"")) {
+                std::cerr << "[Erro] Não foi possível registrar a falha ao obter o destino original.\n";
+            }
             return;
         }
         ::inet_ntop(AF_INET6, &orig_dst->sin6_addr, ip_str, sizeof(ip_str));
         target_port = ntohs(orig_dst->sin6_port);
-        tor_sock = connect_tor_ipv6(*orig_dst);
+        std::string failure_stage;
+        if (!emit_event(
+                connection_id,
+                "connection_started",
+                ",\"family\":\"ipv6\",\"destination_ip\":\"" + json_escape(ip_str) +
+                    "\",\"destination_port\":" + std::to_string(target_port))) {
+            std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o destino.\n";
+            return;
+        }
+        tor_sock = connect_tor_ipv6(*orig_dst, failure_stage);
+        const bool socks_success = tor_sock.has_value();
+        const std::string socks_details =
+            ",\"socks_ip\":\"127.0.0.1\",\"socks_port\":9050,\"success\":" +
+            std::string(socks_success ? "true" : "false") +
+            (socks_success ? "" : ",\"failure_stage\":\"" + failure_stage + "\"");
+        if (!emit_event(connection_id, "socks_result", socks_details)) {
+            std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o resultado SOCKS5.\n";
+            return;
+        }
     }
 
     std::cout << "[Proxy] Redirecionando [" << ip_str << "]:" << target_port << " via Tor\n";
@@ -216,7 +400,14 @@ void handle_client(SocketGuard client_sock, int family) {
         return;
     }
 
+    if (!emit_event(connection_id, "relay_started")) {
+        std::cerr << "[Erro] Conexão recusada porque não foi possível registrar o início do relay.\n";
+        return;
+    }
     relay_traffic(std::move(client_sock), std::move(*tor_sock));
+    if (!emit_event(connection_id, "relay_finished")) {
+        std::cerr << "[Erro] Não foi possível registrar o fim do relay da conexão " << connection_id << ".\n";
+    }
 }
 
 [[nodiscard]] SocketGuard create_server_socket(int family, uint16_t port) {
